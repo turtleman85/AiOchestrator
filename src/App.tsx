@@ -1194,32 +1194,52 @@ function Dashboard() {
 				}}
 			>
 				{/* Desk shadow */}
-				<div className="absolute w-14 h-8 bg-black/10 rounded-full blur-[2px] bottom-[-5px]" />
-				<div className="w-14 h-10 flex flex-col items-center relative">
-					{/* Desk top */}
+				<div className="absolute w-16 h-9 bg-black/20 rounded-sm blur-[2px] bottom-[-6px] left-1/2 -translate-x-1/2" />
+				<div
+					className="w-16 h-12 flex flex-col items-center relative"
+					style={{ imageRendering: "pixelated" }}
+				>
+					{/* Desk top (나무 상판, 픽셀 외곽선) */}
 					<div
-						className={`w-14 h-7 ${isLeaderDesk ? "bg-[#c39b6b] border-[#9b7348]" : "bg-[#debf9f] border-[#c19b77]"} border-t-2 border-l-2 rounded-sm shadow-md flex justify-center items-end pb-1.5 relative z-10`}
+						className={`w-16 h-8 ${isLeaderDesk ? "bg-[#b5834e]" : "bg-[#caa06a]"} rounded-[2px] flex justify-center items-end pb-1 relative z-10`}
+						style={{
+							boxShadow:
+								"0 3px 0 rgba(0,0,0,0.3), inset 0 2px 0 rgba(255,255,255,0.25), inset 0 0 0 2px rgba(90,60,30,0.5)",
+						}}
 					>
-						{/* Laptop/Monitor */}
+						{/* 책상 나뭇결 */}
+						<div className="absolute top-1 left-1 right-1 h-[2px] bg-black/10 rounded-full" />
+						{/* Monitor */}
 						<div
-							className={`w-8 h-4.5 rounded-sm border-t border-l flex items-center justify-center relative ${isWorking ? "bg-[#0f172a] border-[#020617] shadow-[0_-2px_10px_rgba(16,185,129,0.4)]" : "bg-[#1e293b] border-[#0f172a]"}`}
+							className={`w-9 h-5 rounded-[2px] flex items-center justify-center relative ${isWorking ? "bg-[#0b1220]" : "bg-[#243244]"}`}
+							style={{
+								boxShadow: isWorking
+									? "0 0 10px rgba(52,211,153,0.6), inset 0 0 0 2px #05080f"
+									: "inset 0 0 0 2px #0f172a",
+							}}
 						>
-							{isWorking && (
-								<div className="absolute inset-0 bg-emerald-500/10 animate-pulse rounded-sm" />
+							{isWorking ? (
+								<div
+									className="flex flex-col gap-[2px] w-[80%]"
+									style={{ animation: "screenFlicker 1.2s infinite" }}
+								>
+									<div className="h-[2px] bg-emerald-400 rounded-full w-full" />
+									<div className="h-[2px] bg-cyan-400 rounded-full w-[60%]" />
+									<div className="h-[2px] bg-emerald-300 rounded-full w-[80%]" />
+								</div>
+							) : (
+								<div className="w-[70%] h-[60%] bg-[#334155] rounded-[1px]" />
 							)}
-							{isWorking && (
-								<>
-									<div className="w-4 h-[1px] bg-emerald-400 opacity-90 rounded-full ml-0.5" />
-									<div className="w-2 h-[1px] bg-cyan-400 opacity-90 rounded-full ml-0.5" />
-								</>
-							)}
-							{/* Monitor Stand */}
-							<div className="absolute -bottom-1.5 w-2 h-1.5 bg-[#475569]" />
+							{/* Monitor stand */}
+							<div className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-2.5 h-1.5 bg-[#1e293b] rounded-b-[2px]" />
 						</div>
+						{/* Keyboard */}
+						<div className="absolute -bottom-0.5 w-6 h-1.5 bg-[#e2e8f0] rounded-[1px] border border-[#94a3b8]" />
 					</div>
-					{/* Chair */}
-					<div className="absolute -bottom-2 left-1/2 -translate-x-1/2 flex flex-col items-center z-0">
-						<div className="w-5 h-5 bg-[#334155] rounded-full border-2 border-[#1e293b]" />
+					{/* Chair (등받이 있는 픽셀 의자) */}
+					<div className="absolute -bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center z-0">
+						<div className="w-6 h-4 bg-[#3b4a5e] rounded-t-md border-2 border-[#1e293b]" />
+						<div className="w-4 h-2 bg-[#2a3647] rounded-b-sm border-x-2 border-b-2 border-[#1e293b]" />
 					</div>
 				</div>
 			</div>
@@ -1229,20 +1249,42 @@ function Dashboard() {
 	return (
 		<div className="flex min-h-screen bg-[#060b13] text-slate-100 font-sans">
 			<style>{`
+                /* 🎮 레트로 픽셀 게임 오피스 바닥 (Munder Difflin / Animal Crossing 풍) */
                 .office-main-bg {
-                    background-color: #9ba8b8;
-                    background-image: 
-                        linear-gradient(to right, rgba(0,0,0,0.04) 1px, transparent 1px),
-                        linear-gradient(to bottom, rgba(0,0,0,0.04) 1px, transparent 1px);
-                    background-size: 30px 30px;
+                    background-color: #8ba888;
+                    background-image:
+                        linear-gradient(45deg, rgba(255,255,255,0.05) 25%, transparent 25%, transparent 75%, rgba(255,255,255,0.05) 75%),
+                        linear-gradient(45deg, rgba(0,0,0,0.06) 25%, transparent 25%, transparent 75%, rgba(0,0,0,0.06) 75%),
+                        linear-gradient(to right, rgba(0,0,0,0.08) 2px, transparent 2px),
+                        linear-gradient(to bottom, rgba(0,0,0,0.08) 2px, transparent 2px);
+                    background-size: 48px 48px, 48px 48px, 48px 48px, 48px 48px;
+                    background-position: 0 0, 24px 24px, 0 0, 0 0;
+                    image-rendering: pixelated;
+                    box-shadow: inset 0 0 0 4px #6f8c6d, inset 0 0 40px rgba(0,0,0,0.12);
                 }
                 .office-meeting-bg {
-                    background-color: #f4f7fa;
-                    background-image: 
-                        linear-gradient(to right, #e2e8f0 1px, transparent 1px),
-                        linear-gradient(to bottom, #e2e8f0 1px, transparent 1px);
-                    background-size: 20px 20px;
+                    background-color: #e8e0cf;
+                    background-image:
+                        linear-gradient(45deg, rgba(0,0,0,0.04) 25%, transparent 25%, transparent 75%, rgba(0,0,0,0.04) 75%),
+                        linear-gradient(45deg, rgba(0,0,0,0.04) 25%, transparent 25%, transparent 75%, rgba(0,0,0,0.04) 75%),
+                        linear-gradient(to right, rgba(110,80,50,0.12) 2px, transparent 2px),
+                        linear-gradient(to bottom, rgba(110,80,50,0.12) 2px, transparent 2px);
+                    background-size: 40px 40px, 40px 40px, 40px 40px, 40px 40px;
+                    background-position: 0 0, 20px 20px, 0 0, 0 0;
+                    image-rendering: pixelated;
+                    box-shadow: inset 0 0 0 3px #cbbf9e;
                 }
+                .office-lounge-bg {
+                    background-color: #d8c9a8;
+                    background-image:
+                        linear-gradient(45deg, rgba(120,90,50,0.07) 25%, transparent 25%, transparent 75%, rgba(120,90,50,0.07) 75%),
+                        linear-gradient(45deg, rgba(120,90,50,0.07) 25%, transparent 25%, transparent 75%, rgba(120,90,50,0.07) 75%);
+                    background-size: 40px 40px, 40px 40px;
+                    background-position: 0 0, 20px 20px;
+                    image-rendering: pixelated;
+                }
+                @keyframes screenFlicker { 0%,100%{opacity:.85} 50%{opacity:1} }
+                .pixel-outline { box-shadow: 0 2px 0 rgba(0,0,0,0.25), inset 0 0 0 1px rgba(0,0,0,0.15); }
             `}</style>
 
 			{/* 1. Left Column: Settings & Controls */}
@@ -1699,10 +1741,16 @@ function Dashboard() {
 				{/* 3-Room Layout Office Grid */}
 				<div
 					ref={officeRef}
-					className="flex-none min-h-[500px] relative rounded-xl overflow-hidden border-4 border-[#5a6a7c] shadow-2xl flex"
+					className="flex-none min-h-[500px] relative overflow-hidden flex"
+					style={{
+						imageRendering: "pixelated",
+						borderRadius: "10px",
+						boxShadow:
+							"0 0 0 4px #3d2e1e, 0 0 0 8px #6e5433, 0 10px 30px rgba(0,0,0,0.5)",
+					}}
 				>
 					{/* Main Workspace (65%) */}
-					<div className="w-[65%] h-full office-main-bg relative z-0 border-r-4 border-[#78889a]">
+					<div className="w-[65%] h-full office-main-bg relative z-0 border-r-4 border-[#6e5433]">
 						{renderPottedTree(4, 10)}
 						{renderPottedTree(92, 10)}
 						{renderPottedTree(4, 60)}
@@ -1723,7 +1771,7 @@ function Dashboard() {
 					{/* Right Area (35%) */}
 					<div className="w-[35%] h-full flex flex-col z-0">
 						{/* Meeting Room (65%) */}
-						<div className="h-[65%] office-meeting-bg relative border-b-4 border-[#78889a] flex items-center justify-center">
+						<div className="h-[65%] office-meeting-bg relative border-b-4 border-[#6e5433] flex items-center justify-center">
 							{/* Whiteboard */}
 							<div className="absolute top-2 w-[70%] h-[12%] bg-white border-2 border-[#cbd5e1] rounded shadow-sm flex flex-col items-center justify-center">
 								<div className="flex gap-1 mb-1">
@@ -1752,7 +1800,7 @@ function Dashboard() {
 						</div>
 
 						{/* Lounge (35%) */}
-						<div className="h-[35%] bg-white relative">
+						<div className="h-[35%] office-lounge-bg relative">
 							{/* LOUNGE badge */}
 							<div className="absolute top-3 left-3 border-2 border-emerald-400 rounded-full px-2 py-0.5 text-[8px] font-bold text-emerald-500 bg-white shadow-sm flex items-center gap-1 z-10">
 								☕ LOUNGE
