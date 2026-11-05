@@ -31,6 +31,9 @@ from pptx.util import Inches, Pt
 from dotenv import load_dotenv
 from google import genai
 
+# 🧠 장기 메모리 (로컬 파일 기반, 외부 전송 없음)
+import memory_store
+
 # 💡 .env 보안 파일 로드
 load_dotenv()
 
@@ -328,6 +331,44 @@ app.mount("/reports", StaticFiles(directory=os.path.join(os.getcwd(), "public", 
 
 # ContextVar to accumulate token usage for the current request
 request_token_usage = contextvars.ContextVar("request_token_usage", default=None)
+
+# ============================================================================
+# 💸 [비용 서킷 브레이커]
+#   요청 1건이 쓸 수 있는 누적 토큰 상한과, 단일 LLM 호출 1회의 토큰 상한을 둔다.
+#   상한 초과 시 이후 LLM/CLI 호출을 차단하여 토큰 폭주(runaway)를 막는다.
+#   한도는 .env로 조정 가능.
+# ============================================================================
+MAX_TOKENS_PER_REQUEST = int(os.getenv("MAX_TOKENS_PER_REQUEST", "2000000"))   # 요청 1건 누적 상한
+MAX_TOKENS_PER_CALL = int(os.getenv("MAX_TOKENS_PER_CALL", "400000"))          # 단일 호출 입력 상한(추정)
+
+
+class CircuitBreakerTripped(Exception):
+    """토큰 상한 초과로 작업을 중단시킬 때 발생."""
+    pass
+
+
+def check_circuit_breaker(about_to_spend_chars=0):
+    """
+    현재 요청의 누적 토큰이 상한을 넘었는지 검사. 넘었으면 CircuitBreakerTripped 발생.
+    about_to_spend_chars: 지금 보내려는 프롬프트 길이(글자). 1토큰≈3글자로 추정.
+    """
+    usage = request_token_usage.get()
+    if usage is None:
+        return  # 요청 컨텍스트 밖(단독 호출 등)에서는 무시
+
+    about_to_spend_tokens = about_to_spend_chars // 3
+    if about_to_spend_tokens > MAX_TOKENS_PER_CALL:
+        raise CircuitBreakerTripped(
+            f"단일 호출 토큰 상한 초과: 약 {about_to_spend_tokens:,} 토큰 요청 "
+            f"(상한 {MAX_TOKENS_PER_CALL:,}). 프롬프트/컨텍스트를 줄이세요."
+        )
+
+    current = usage.get("total_tokens", 0)
+    if current >= MAX_TOKENS_PER_REQUEST:
+        raise CircuitBreakerTripped(
+            f"요청 누적 토큰 상한 초과: 현재 {current:,} 토큰 "
+            f"(상한 {MAX_TOKENS_PER_REQUEST:,}). 이후 분석을 중단합니다."
+        )
 
 # React 프론트엔드 통신을 위한 CORS 설정
 app.add_middleware(
@@ -810,6 +851,9 @@ async def call_claude_cli_async(prompt, cwd=None, role="backend"):
     if not os.path.exists(KIRO_CLI_PATH):
         raise Exception(f"kiro-cli 실행 파일을 찾을 수 없습니다: {KIRO_CLI_PATH} (.env의 KIRO_CLI_PATH로 지정 가능)")
 
+    # 💸 비용 서킷 브레이커 검사 (요청 누적/단일 호출 상한)
+    check_circuit_breaker(about_to_spend_chars=len(prompt))
+
     cmd = [KIRO_CLI_PATH, "chat", "--no-interactive", "--trust-all-tools", "--wrap", "never"]
     work_dir = cwd if (cwd and os.path.isdir(cwd)) else r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator"
 
@@ -1287,6 +1331,8 @@ def build_leader_review_prompt(plan, agent_results, jira_info, log_text, generat
 # --- [🚀 비동기 Gemini API 호출 래퍼] ---
 async def call_gemini_async(client, model_name, prompt, base64_images=None):
     """동기 Gemini SDK 호출을 asyncio 비동기로 래핑하고, 멀티모달 이미지를 지원합니다. (503/429 오류 시 재시도 및 1.5 모델 폴백 적용)"""
+    # 💸 비용 서킷 브레이커 검사 (요청 누적/단일 호출 상한)
+    check_circuit_breaker(about_to_spend_chars=len(prompt))
     contents = [prompt]
     if base64_images:
         for b64_str in base64_images:
@@ -1693,6 +1739,14 @@ async def process_orchestration(request: Request):
                 except Exception as e:
                     print(f"Jira API Connect Pass ({agent_name}): {e}")
 
+            # 🧠 해당 에이전트가 맡은 프로젝트들의 과거 분석 기억 조회
+            memory_ctx = memory_store.recall_for_projects(agent_projects)
+            if memory_ctx:
+                print(f"🧠 [{agent_name}] 과거 기억 주입 ({len(memory_ctx)}자)")
+
+            def _with_memory(p):
+                return (p + f"\n\n{memory_ctx}\n") if memory_ctx else p
+
             try:
                 # 📸 이미지가 첨부된 경우 Kiro CLI 대신 Gemini 멀티모달로 분석
                 is_kiro_cli = (model_name == "claude-cli")
@@ -1703,7 +1757,7 @@ async def process_orchestration(request: Request):
 
                 if is_kiro_cli:
                     # 🆕 Kiro CLI 하네스 호출 (MCP로 소스/DB/로그 직접 탐색, 프로젝트 steering 자동 로드)
-                    prompt = build_claude_cli_prompt(agent_data, agent_jira_info, agent_log_text, engine_label="Kiro-CLI")
+                    prompt = _with_memory(build_claude_cli_prompt(agent_data, agent_jira_info, agent_log_text, engine_label="Kiro-CLI"))
                     primary_project = next((p for p in agent_projects if p != "db_meta"), None)
                     cwd = f"C:\\Users\\LEEJAEJUN\\IdeaProjects\\{primary_project}" if primary_project else None
                     try:
@@ -1718,7 +1772,7 @@ async def process_orchestration(request: Request):
                         fallback_prompt = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, agent_jira_info, agent_log_text, engine_label="Gemini-Fallback")
                         if live_db_ctx or live_log_ctx:
                             fallback_prompt += f"\n\n[🔴 실시간 MCP 조회 데이터 — 아래 실제 데이터를 최우선 근거로 분석하십시오]\n{live_db_ctx}\n{live_log_ctx}\n"
-                        result = await call_gemini_async(gemini_client, "gemini-2.5-flash", fallback_prompt, log_images)
+                        result = await call_gemini_async(gemini_client, "gemini-2.5-flash", _with_memory(fallback_prompt), log_images)
                         print(f"✅ [{agent_name}] Gemini 폴백 분석 완료! (결과 {len(result)}자)")
                 else:
                     # Gemini 엔진: 정적 컨텍스트 + 규칙 기반 Live 데이터 주입
@@ -1729,7 +1783,7 @@ async def process_orchestration(request: Request):
                     prompt = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, agent_jira_info, agent_log_text, engine_label=model_name)
                     if live_db_ctx or live_log_ctx:
                         prompt += f"\n\n[🔴 실시간 MCP 조회 데이터 — 아래 실제 데이터를 최우선 근거로 분석하십시오]\n{live_db_ctx}\n{live_log_ctx}\n"
-                    result = await call_gemini_async(gemini_client, model_name, prompt, log_images)
+                    result = await call_gemini_async(gemini_client, model_name, _with_memory(prompt), log_images)
                     print(f"✅ [{agent_name}] Gemini + Live 분석 완료! (결과 {len(result)}자)")
             except Exception as agent_err:
                 print(f"🔴 [{agent_name}] 에이전트 분석 중 치명적 오류 발생 (생략 진행): {agent_err}")
@@ -1968,6 +2022,20 @@ async def process_orchestration(request: Request):
                 "result": res,
                 "result_html": res_html
             }
+
+        # 🧠 분석에 참여한 프로젝트별로 최종 통합 리포트를 장기 메모리에 저장
+        try:
+            analyzed_projects = set()
+            for a in working_agents_raw:
+                for p in (a.get("assignedProjects") or []):
+                    if p != "db_meta":
+                        analyzed_projects.add(p)
+            for proj in analyzed_projects:
+                memory_store.remember(proj, response_text, jira_key=jira_key or "", request_excerpt=(log_text or ""))
+            if analyzed_projects:
+                print(f"🧠 [Memory] {len(analyzed_projects)}개 프로젝트에 분석 기억 저장: {', '.join(analyzed_projects)}")
+        except Exception as mem_err:
+            print(f"⚠️ [Memory] 저장 중 경고(무시): {mem_err}")
 
         # 리액트 화면단으로 최종 리포트 반환
         usage = request_token_usage.get() or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -2465,6 +2533,11 @@ async def run_auto_orchestration_core(
         for proj in all_projects:
             if "db_meta" in proj:
                 continue
+            # 🧠 장기 메모리에 최종 리포트 저장
+            try:
+                memory_store.remember(proj, final_report, jira_key=jira_key or "", request_excerpt=(log_text or ""))
+            except Exception as mem_err:
+                print(f"⚠️ [Memory] 저장 경고(무시, {proj}): {mem_err}")
             target_dir = f"../{proj}/report/{today_str}"
             os.makedirs(target_dir, exist_ok=True)
             target_file = f"{target_dir}/{file_name}"
