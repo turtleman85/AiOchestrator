@@ -489,11 +489,279 @@ def get_smart_context(all_projects, log_text, db_filter=None):
     return project_md_ctx, db_ctx, frontend_navi_ctx
 
 
+# ============================================================================
+# 🔌 [LIVE MCP 데이터 소스 직접 연동]
+#   Claude-CLI가 MCP로 자율 조회하던 것을, server.py가 직접 Oracle/OpenSearch에
+#   접속해 실데이터를 가져오는 방식으로 대체한다. (Gemini는 MCP 미지원이므로 주입식)
+# ============================================================================
+
+# Oracle thick 모드 1회 초기화 플래그
+_ORACLE_CLIENT_READY = False
+_ORACLE_INSTANT_CLIENT_DIR = r"C:\Oracle2\instantclient_23_0"
+_DB_CONFIG_PATH = r"C:\mcp-oracle\config\db-config.json"
+
+# OpenSearch 설정 (mcp_opensearch_server.py와 동일)
+_OPENSEARCH_URL = "{OPENSEARCH_URL}"
+_OPENSEARCH_AUTH = ("{OPENSEARCH_USER}", "{OPENSEARCH_PASSWORD}")
+
+
+def _ensure_oracle_client():
+    """Oracle Instant Client(thick mode)를 1회만 초기화한다."""
+    global _ORACLE_CLIENT_READY
+    if _ORACLE_CLIENT_READY:
+        return
+    import oracledb
+    try:
+        oracledb.init_oracle_client(lib_dir=_ORACLE_INSTANT_CLIENT_DIR)
+    except Exception as e:
+        # 이미 초기화된 경우 등은 무시
+        print(f"⚠️ [Oracle] init_oracle_client 경고(무시 가능): {e}")
+    _ORACLE_CLIENT_READY = True
+
+
+def _load_db_config(db_name):
+    """db-config.json에서 지정 DB 접속 정보를 읽는다."""
+    with open(_DB_CONFIG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    return cfg.get(db_name)
+
+
+# 위험 SQL 차단 키워드 (oracle-mcp.js의 validateSql과 동일 정책)
+_BLOCKED_SQL_KEYWORDS = ["DELETE", "UPDATE", "DROP", "TRUNCATE", "ALTER", "INSERT", "MERGE", "GRANT", "REVOKE"]
+
+
+def query_oracle_live(db_name, sql, max_rows=50):
+    """
+    실제 Oracle DB에 SELECT 쿼리를 날려 결과를 문자열로 반환한다. (읽기 전용)
+    - db_name: db-config.json의 키 (예: 'SMTC')
+    - sql: SELECT 문
+    - max_rows: 최대 반환 행 수
+    """
+    upper = sql.upper()
+    for kw in _BLOCKED_SQL_KEYWORDS:
+        if kw in upper:
+            return f"🚫 차단된 SQL 키워드: {kw} (읽기 전용만 허용)"
+
+    cfg = _load_db_config(db_name)
+    if not cfg or cfg.get("type") != "oracle":
+        return f"⚠️ Oracle DB 설정을 찾을 수 없습니다: {db_name}"
+
+    try:
+        _ensure_oracle_client()
+        import oracledb
+        conn = oracledb.connect(
+            user=cfg["user"], password=cfg["password"], dsn=cfg["connectString"]
+        )
+        try:
+            cur = conn.cursor()
+            cur.execute(sql)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchmany(max_rows)
+            cur.close()
+        finally:
+            conn.close()
+
+        if not rows:
+            return f"✅ [{db_name}] 쿼리 결과가 없습니다.\nSQL: {sql}"
+
+        lines = [" | ".join(cols)]
+        for r in rows:
+            lines.append(" | ".join("" if v is None else str(v) for v in r))
+        return f"✅ [{db_name} Live 조회 결과 {len(rows)}행]\nSQL: {sql}\n" + "\n".join(lines)
+    except Exception as e:
+        return f"🚨 [{db_name}] Oracle 조회 에러: {e}\nSQL: {sql}"
+
+
+def get_oracle_table_schema_live(db_name, table):
+    """실제 Oracle DB에서 테이블 컬럼 스키마를 조회한다."""
+    cfg = _load_db_config(db_name)
+    if not cfg or cfg.get("type") != "oracle":
+        return f"⚠️ Oracle DB 설정을 찾을 수 없습니다: {db_name}"
+    try:
+        _ensure_oracle_client()
+        import oracledb
+        conn = oracledb.connect(
+            user=cfg["user"], password=cfg["password"], dsn=cfg["connectString"]
+        )
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT column_name, data_type, data_length, nullable
+                FROM all_tab_columns
+                WHERE upper(table_name) = upper(:t)
+                ORDER BY column_id
+                """,
+                {"t": table},
+            )
+            rows = cur.fetchall()
+            cur.close()
+        finally:
+            conn.close()
+        if not rows:
+            return f"⚠️ [{db_name}] 테이블을 찾을 수 없습니다: {table}"
+        lines = [f"[{db_name}.{table} 스키마]", "COLUMN | TYPE | LEN | NULLABLE"]
+        for c, t, l, n in rows:
+            lines.append(f"{c} | {t} | {l} | {n}")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"🚨 [{db_name}] 스키마 조회 에러: {e}"
+
+
+def search_opensearch_live(query_string="*", index="smtc-backend-*", size=10,
+                           from_time="now-1h", to_time="now"):
+    """
+    실제 OpenSearch에 로그 검색을 날려 결과를 문자열로 반환한다.
+    mcp_opensearch_server.py의 search_opensearch_logs와 동일 로직.
+    """
+    import urllib3, urllib.parse
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    url = f"{_OPENSEARCH_URL}/{index}/_search"
+    payload = {
+        "size": size,
+        "query": {
+            "bool": {
+                "must": [{"query_string": {"query": query_string}}],
+                "filter": [{"range": {"@timestamp": {"gte": from_time, "lte": to_time}}}],
+            }
+        },
+        "sort": [{"@timestamp": {"order": "desc"}}],
+    }
+    try:
+        res = requests.get(url, headers={"Content-Type": "application/json"},
+                           auth=_OPENSEARCH_AUTH, json=payload, verify=False, timeout=15)
+        if res.status_code != 200:
+            return f"⚠️ OpenSearch 요청 실패 (HTTP {res.status_code}): {res.text[:300]}"
+        hits = res.json().get("hits", {}).get("hits", [])
+        if not hits:
+            return f"✅ '{query_string}' 조건에 맞는 OpenSearch 로그가 없습니다."
+        results = []
+        for hit in hits:
+            src = hit.get("_source", {})
+            ts = src.get("@timestamp") or src.get("log_time") or "N/A"
+            level = src.get("level", "N/A")
+            msg = src.get("message", "No message")
+            pod = src.get("k8s.pod.name", "UnknownPod")
+            results.append(f"[{ts}] [{level}] [{pod}] {msg}")
+        encoded_query = urllib.parse.quote(query_string)
+        dashboard_url = (
+            f"{_OPENSEARCH_URL}/_dashboards/app/data-explorer/discover#?"
+            f"_a=(discover:(columns:!(_source),isDirty:!f,sort:!()),"
+            f"metadata:(indexPattern:a66364e0-4251-11ee-93e6-a90b1b8affa4,view:discover))"
+            f"&_g=(filters:!(),refreshInterval:(pause:!t,value:0),time:(from:'{from_time}',to:'{to_time}'))"
+            f"&_q=(filters:!(),query:(language:kuery,query:'{encoded_query}'))"
+        )
+        return (f"✅ [OpenSearch Live 로그 검색 결과 ({len(hits)}건)]\n" + "\n".join(results)
+                + f"\n\n🔗 [OpenSearch Dashboards 바로보기]({dashboard_url})")
+    except Exception as e:
+        return f"🚨 OpenSearch 연결 에러: {e}"
+
+
+# ============================================================================
+# 🎯 [규칙 기반 LIVE 컨텍스트 수집기]
+#   사용자 입력/Jira 텍스트에서 테이블명·에러 키워드를 규칙으로 추출하여
+#   실제 Oracle 스키마와 OpenSearch 로그를 조회해 컨텍스트 문자열로 반환한다.
+# ============================================================================
+
+# Oracle 테이블명 후보 패턴: 대문자/숫자/언더스코어, 언더스코어 1개 이상 포함, 4자 이상
+_TABLE_NAME_PATTERN = re.compile(r'\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b')
+
+# 로그/스택트레이스에서 뽑을 에러 키워드 후보 (자바 예외류)
+_ERROR_TOKEN_PATTERN = re.compile(r'\b([A-Za-z]+(?:Exception|Error))\b')
+
+# 테이블명으로 오인하기 쉬운 일반 상수/키워드 제외 목록
+_TABLE_NAME_STOPWORDS = {
+    "NULL_POINTER", "CLAUDE_CLI", "GEMINI_FLASH", "GEMINI_PRO",
+    "ROOT_CAUSE", "SCREN_ID", "FILE_NM", "HTTP_STATUS",
+}
+
+
+def _extract_table_candidates(text, limit=4):
+    """텍스트에서 Oracle 테이블명 후보를 추출한다 (등장 순서, 중복 제거)."""
+    if not text:
+        return []
+    seen = []
+    for m in _TABLE_NAME_PATTERN.findall(text):
+        u = m.upper()
+        if u in _TABLE_NAME_STOPWORDS:
+            continue
+        if u not in seen:
+            seen.append(u)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def _extract_error_keywords(text, limit=3):
+    """텍스트에서 자바 예외 키워드를 추출한다 (예: NullPointerException)."""
+    if not text:
+        return []
+    seen = []
+    for m in _ERROR_TOKEN_PATTERN.findall(text):
+        if m not in seen:
+            seen.append(m)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def collect_live_context(agent_role, log_text, jira_info="", db_filter=None):
+    """
+    규칙 기반으로 실제 DB 스키마 + OpenSearch 로그를 조회해 컨텍스트 문자열을 만든다.
+    - agent_role: 'backend'/'frontend' 등. backend 계열일 때만 DB/로그 수집.
+    - log_text: 사용자 입력(로그/요청)
+    - jira_info: Jira 티켓 요약/설명
+    - db_filter: 타겟 DB 이름 (없으면 SMTC 기본)
+    반환: (live_db_ctx, live_log_ctx)  — 수집 내용이 없으면 빈 문자열
+    """
+    # 프론트엔드 전용 에이전트는 DB/로그 주입 생략
+    if agent_role and agent_role.lower() == "frontend":
+        return "", ""
+
+    target_db = (db_filter.strip().upper() if db_filter else "SMTC")
+    combined_text = f"{log_text}\n{jira_info}"
+
+    # ── 1) 실제 테이블 스키마 조회 ──
+    live_db_ctx = ""
+    table_candidates = _extract_table_candidates(combined_text)
+    if table_candidates:
+        print(f"🎯 [Live 컨텍스트] 테이블 후보({target_db}): {table_candidates}")
+        schema_blocks = []
+        for tbl in table_candidates:
+            schema = get_oracle_table_schema_live(target_db, tbl)
+            # 존재하지 않는 테이블(경고 메시지)은 컨텍스트에서 제외
+            if schema and not schema.startswith("⚠️") and not schema.startswith("🚨"):
+                schema_blocks.append(schema)
+        if schema_blocks:
+            live_db_ctx = ("\n[🔴 실제 DB 스키마 (Live 조회 — " + target_db + ")]\n"
+                           + "\n\n".join(schema_blocks))
+
+    # ── 2) 실제 OpenSearch 로그 조회 ──
+    live_log_ctx = ""
+    error_keywords = _extract_error_keywords(combined_text)
+    if error_keywords:
+        # 예외 키워드로 OR 검색
+        q = " OR ".join(f'message:*{kw}*' for kw in error_keywords)
+        print(f"🎯 [Live 컨텍스트] 로그 검색 키워드: {error_keywords}")
+        log_result = search_opensearch_live(query_string=q, size=10, from_time="now-1d")
+        live_log_ctx = f"\n[🔴 실제 운영 로그 (OpenSearch Live 조회)]\n{log_result}"
+    elif log_text and len(log_text.strip()) > 0:
+        # 예외 키워드가 없어도 backend 에이전트면 최근 ERROR 로그를 한 번 긁어준다
+        print("🎯 [Live 컨텍스트] 예외 키워드 없음 → 최근 ERROR 로그 조회")
+        log_result = search_opensearch_live(query_string="level:ERROR", size=5, from_time="now-1h")
+        if "로그가 없습니다" not in log_result:
+            live_log_ctx = f"\n[🔴 최근 운영 ERROR 로그 (OpenSearch Live)]\n{log_result}"
+
+    return live_db_ctx, live_log_ctx
+
+
 # --- [🔧 엔진 매핑 상수] ---
 ENGINE_MAP = {
     "Gemini-Flash": "gemini-2.5-flash",
     "Gemini-Pro": "gemini-2.5-pro",
-    "Claude-CLI": "claude-cli",  # 🆕 로컬 Claude Code CLI 하네스
+    "Kiro-CLI": "claude-cli",    # 🆕 로컬 Kiro CLI 하네스 (MCP 자율 탐색)
+    "Claude-CLI": "claude-cli",  # (하위호환) 기존 저장된 Claude-CLI 에이전트도 Kiro CLI로 처리
 }
 
 # --- [🔒 Claude CLI 동시 실행 제한 (최대 3개)] ---
@@ -521,7 +789,77 @@ def decode_output(data):
             continue
     return data.decode("utf-8", errors="replace")
 
+# --- [🚀 Kiro CLI 하네스 설정] ---
+# kiro-cli 실행 파일 경로: .env의 KIRO_CLI_PATH > PATH > 기본 설치 경로(%LOCALAPPDATA%\Kiro-Cli)
+KIRO_CLI_PATH = (
+    os.getenv("KIRO_CLI_PATH")
+    or shutil.which("kiro-cli")
+    or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Kiro-Cli", "kiro-cli.exe")
+)
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
 async def call_claude_cli_async(prompt, cwd=None, role="backend"):
+    """
+    로컬 Kiro CLI 하네스 호출 (기존 Claude-CLI 자리를 그대로 대체).
+    - kiro-cli chat --no-interactive --trust-all-tools 로 one-shot 실행, 프롬프트는 stdin 전달
+    - MCP(filesystem / multi_db / opensearch 등)는 ~/.kiro/settings/mcp.json 설정을 kiro-cli가 직접 사용
+    - cwd를 프로젝트 폴더로 주면 해당 프로젝트의 .kiro/steering/*.md 가 자동 로드됨
+    - 함수명/시그니처는 기존 호출부(팀장 기획/피드백/취합/2차 재분석/개발 모드) 호환을 위해 유지
+    """
+    if not os.path.exists(KIRO_CLI_PATH):
+        raise Exception(f"kiro-cli 실행 파일을 찾을 수 없습니다: {KIRO_CLI_PATH} (.env의 KIRO_CLI_PATH로 지정 가능)")
+
+    cmd = [KIRO_CLI_PATH, "chat", "--no-interactive", "--trust-all-tools", "--wrap", "never"]
+    work_dir = cwd if (cwd and os.path.isdir(cwd)) else r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator"
+
+    async with CLAUDE_SEMAPHORE:
+        print(f"🔵 [Kiro CLI] 프로세스 시작 (cwd: {work_dir}, role: {role}, 프롬프트 {len(prompt)}자)")
+        loop = asyncio.get_event_loop()
+
+        def _run_subprocess():
+            return subprocess.run(
+                cmd,
+                input=prompt.encode("utf-8"),
+                capture_output=True,
+                cwd=work_dir,
+                timeout=CLAUDE_TIMEOUT_SECONDS,
+            )
+
+        try:
+            proc = await loop.run_in_executor(None, _run_subprocess)
+        except subprocess.TimeoutExpired:
+            print(f"🔴 [Kiro CLI] {CLAUDE_TIMEOUT_SECONDS}초 타임아웃 → 프로세스 강제 종료")
+            raise Exception(f"Kiro CLI 타임아웃 ({CLAUDE_TIMEOUT_SECONDS}초 초과)")
+
+        # stdout = 최종 답변, stderr = 툴 실행 로그([tool] Running ...)
+        result = _ANSI_ESCAPE.sub("", decode_output(proc.stdout)).strip()
+        tool_log = _ANSI_ESCAPE.sub("", decode_output(proc.stderr))
+        tool_lines = [l for l in tool_log.splitlines() if l.strip().startswith("[tool] Running")]
+        if tool_lines:
+            print(f"🛠️ [Kiro CLI] MCP/툴 호출 {len(tool_lines)}회: " + ", ".join(l.split("Running:")[-1].strip() for l in tool_lines[:8]))
+
+        if proc.returncode != 0 or not result:
+            error_msg = f"stdout: {result[:500]}\nstderr: {tool_log[-800:]}"
+            print(f"🔴 [Kiro CLI] 에러 발생 (exit code {proc.returncode}): {error_msg}")
+            raise Exception(f"Kiro CLI 에러 (exit code {proc.returncode}): {error_msg}")
+
+        print(f"🟢 [Kiro CLI] 프로세스 완료 (결과 {len(result)}자)")
+
+        # 💡 토큰 추정치 누적 (1토큰 ≈ 3글자 기준)
+        usage = request_token_usage.get()
+        if usage is not None:
+            estimated_prompt = len(prompt) // 3
+            estimated_completion = len(result) // 3
+            usage["prompt_tokens"] += estimated_prompt
+            usage["completion_tokens"] += estimated_completion
+            usage["total_tokens"] += (estimated_prompt + estimated_completion)
+
+        return result
+
+
+async def _call_claude_cli_legacy(prompt, cwd=None, role="backend"):
+    """(보존용) 원래의 Claude-CLI subprocess 호출. 현재 미사용."""
     cmd = ["claude.cmd" if os.name == "nt" else "claude", "-p", "--output-format", "text", "--dangerously-skip-permissions"]
 
     # 💡 역할별 MCP 설정 파일로 필요한 서버만 로드 (7개 전부 → 1~2개)
@@ -1356,36 +1694,43 @@ async def process_orchestration(request: Request):
                     print(f"Jira API Connect Pass ({agent_name}): {e}")
 
             try:
-                # 📸 만약 이미지가 첨부되어 있다면 Claude CLI 대신 Gemini 모델을 사용하여 이미지 분석을 지원합니다.
-                is_claude_cli = (model_name == "claude-cli")
-                if is_claude_cli and log_images:
-                    print(f"📸 [{agent_name}] 이미지가 첨부되어 있어 Claude CLI 대신 Gemini-Flash를 사용하여 멀티모달 분석을 수행합니다.")
-                    is_claude_cli = False
+                # 📸 이미지가 첨부된 경우 Kiro CLI 대신 Gemini 멀티모달로 분석
+                is_kiro_cli = (model_name == "claude-cli")
+                if is_kiro_cli and log_images:
+                    print(f"📸 [{agent_name}] 이미지 첨부 → Kiro CLI 대신 Gemini-Flash 멀티모달 분석")
+                    is_kiro_cli = False
                     model_name = "gemini-2.5-flash"
 
-                if is_claude_cli:
-                    # 🆕 Claude CLI 하네스 호출 (MCP 서버 활용, 컨텍스트 자동 탐색)
-                    prompt = build_claude_cli_prompt(agent_data, agent_jira_info, agent_log_text, engine_label="Claude-CLI")
-
-                    # 첫 번째 프로젝트 폴더를 작업 디렉토리로 설정
+                if is_kiro_cli:
+                    # 🆕 Kiro CLI 하네스 호출 (MCP로 소스/DB/로그 직접 탐색, 프로젝트 steering 자동 로드)
+                    prompt = build_claude_cli_prompt(agent_data, agent_jira_info, agent_log_text, engine_label="Kiro-CLI")
                     primary_project = next((p for p in agent_projects if p != "db_meta"), None)
                     cwd = f"C:\\Users\\LEEJAEJUN\\IdeaProjects\\{primary_project}" if primary_project else None
-
                     try:
                         result = await call_claude_cli_async(prompt, cwd=cwd, role=agent_role)
-                        print(f"✅ [{agent_name}] Claude CLI 독립 분석 완료! (결과 {len(result)}자)")
+                        print(f"✅ [{agent_name}] Kiro CLI 독립 분석 완료! (결과 {len(result)}자)")
                     except Exception as cli_err:
-                        print(f"⚠️ [{agent_name}] Claude CLI 독립 분석 실패 ({cli_err}). Gemini Flash로 자동 폴백합니다.")
+                        print(f"⚠️ [{agent_name}] Kiro CLI 분석 실패 ({cli_err}). Gemini + Live 주입으로 폴백합니다.")
                         md_ctx, db_ctx, navi_ctx = get_smart_context(agent_projects, agent_log_text)
+                        live_db_ctx, live_log_ctx = await asyncio.get_event_loop().run_in_executor(
+                            None, lambda: collect_live_context(agent_role, agent_log_text, agent_jira_info)
+                        )
                         fallback_prompt = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, agent_jira_info, agent_log_text, engine_label="Gemini-Fallback")
+                        if live_db_ctx or live_log_ctx:
+                            fallback_prompt += f"\n\n[🔴 실시간 MCP 조회 데이터 — 아래 실제 데이터를 최우선 근거로 분석하십시오]\n{live_db_ctx}\n{live_log_ctx}\n"
                         result = await call_gemini_async(gemini_client, "gemini-2.5-flash", fallback_prompt, log_images)
-                        print(f"✅ [{agent_name}] Gemini Flash 폴백 분석 완료! (결과 {len(result)}자)")
+                        print(f"✅ [{agent_name}] Gemini 폴백 분석 완료! (결과 {len(result)}자)")
                 else:
-                    # 기존 Gemini API 호출 (컨텍스트 수동 삽입)
+                    # Gemini 엔진: 정적 컨텍스트 + 규칙 기반 Live 데이터 주입
                     md_ctx, db_ctx, navi_ctx = get_smart_context(agent_projects, agent_log_text)
+                    live_db_ctx, live_log_ctx = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: collect_live_context(agent_role, agent_log_text, agent_jira_info)
+                    )
                     prompt = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, agent_jira_info, agent_log_text, engine_label=model_name)
+                    if live_db_ctx or live_log_ctx:
+                        prompt += f"\n\n[🔴 실시간 MCP 조회 데이터 — 아래 실제 데이터를 최우선 근거로 분석하십시오]\n{live_db_ctx}\n{live_log_ctx}\n"
                     result = await call_gemini_async(gemini_client, model_name, prompt, log_images)
-                    print(f"✅ [{agent_name}] Gemini 독립 분석 완료! (결과 {len(result)}자)")
+                    print(f"✅ [{agent_name}] Gemini + Live 분석 완료! (결과 {len(result)}자)")
             except Exception as agent_err:
                 print(f"🔴 [{agent_name}] 에이전트 분석 중 치명적 오류 발생 (생략 진행): {agent_err}")
                 result = f"⚠️ **[{agent_name} 에이전트 업무 불능]** API 호출 한도(Rate Limit), 할당량(Quota) 초과 또는 연동 오류가 발생하여 이 영역에 대한 심층 분석을 완료할 수 없습니다.\n* (상세 오류내용: {str(agent_err)})"
@@ -1683,7 +2028,7 @@ DEFAULT_AGENTS = [
     {
         "id": "agent_be1",
         "name": "백엔드/DB 에이전트1",
-        "engine": "Claude-CLI",
+        "engine": "Kiro-CLI",
         "role": "backend",
         "status": "idle",
         "spriteAsset": "👨‍💻",
@@ -1695,7 +2040,7 @@ DEFAULT_AGENTS = [
     {
         "id": "agent_be2",
         "name": "백엔드/DB 에이전트2",
-        "engine": "Claude-CLI",
+        "engine": "Kiro-CLI",
         "role": "backend",
         "status": "idle",
         "spriteAsset": "🧙‍♂️",
@@ -1860,39 +2205,46 @@ async def run_auto_orchestration_core(
         }
 
         try:
-            # 📸 만약 이미지가 첨부되어 있다면 Claude CLI 대신 Gemini 모델을 사용하여 이미지 분석을 지원합니다.
-            is_claude_cli = (model_name == "claude-cli")
-            if is_claude_cli and log_images:
-                print(f"📸 [{agent_name}] 이미지가 첨부되어 있어 Claude CLI 대신 Gemini-Flash를 사용하여 멀티모달 분석을 수행합니다.")
-                is_claude_cli = False
+            # 📸 이미지가 첨부된 경우 Kiro CLI 대신 Gemini 멀티모달로 분석
+            is_kiro_cli = (model_name == "claude-cli")
+            if is_kiro_cli and log_images:
+                print(f"📸 [{agent_name}] 이미지 첨부 → Kiro CLI 대신 Gemini-Flash 멀티모달 분석")
+                is_kiro_cli = False
                 model_name = "gemini-2.5-flash"
 
-            if is_claude_cli:
-                prompt = build_claude_cli_prompt(agent_data, jira_info, log_text)
+            feedback_block = ""
+            if feedback:
+                feedback_block = f"\n\n[👔 팀장의 1차 검토 피드백 및 보완 지시]\n{feedback}\n\n위 피드백 사항을 반드시 반영하여 기존 분석 보고서를 보완 및 최종 업데이트하십시오."
+
+            async def _gemini_with_live(label):
+                md_ctx, db_ctx, navi_ctx = get_smart_context(agent_projects, log_text, db_filter=db_filter)
+                live_db_ctx, live_log_ctx = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: collect_live_context(agent_role, log_text, jira_info, db_filter=db_filter)
+                )
+                p = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, jira_info, log_text, engine_label=label) + feedback_block
+                if live_db_ctx or live_log_ctx:
+                    p += f"\n\n[🔴 실시간 MCP 조회 데이터 — 아래 실제 데이터를 최우선 근거로 분석하십시오]\n{live_db_ctx}\n{live_log_ctx}\n"
+                gm = model_name if model_name != "claude-cli" else "gemini-2.5-flash"
+                return await call_gemini_async(gemini_client, gm, p, log_images)
+
+            if is_kiro_cli:
+                # 🆕 Kiro CLI 하네스 (MCP 자율 탐색 + 프로젝트 steering 자동 로드)
+                prompt = build_claude_cli_prompt(agent_data, jira_info, log_text, engine_label="Kiro-CLI")
                 if db_filter:
-                    prompt = f"ℹ️ [DB 스키마 타겟팅 안내] 이번 분석은 주로 {db_filter} 관련 데이터베이스(예: {db_filter}_ERD.xlsx 등)를 중점적으로 확인하십시오.\n\n" + prompt
-                if feedback:
-                    prompt += f"\n\n[👔 팀장의 1차 검토 피드백 및 보완 지시]\n{feedback}\n\n위 피드백 사항을 반드시 반영하여 기존 분석 보고서를 보완 및 최종 업데이트하십시오."
+                    prompt = f"ℹ️ [DB 타겟팅 안내] 이번 분석은 주로 {db_filter} 관련 데이터베이스를 중점적으로 확인하십시오. (multi_db MCP 활용)\n\n" + prompt
+                prompt += feedback_block
                 primary_project = next((p for p in agent_projects if p != "db_meta"), None)
                 cwd = f"C:\\Users\\LEEJAEJUN\\IdeaProjects\\{primary_project}" if primary_project else None
                 try:
                     result = await call_claude_cli_async(prompt, cwd=cwd, role=agent_role)
-                    print(f"✅ [{agent_name}] Claude CLI 분석 완료 ({len(result)}자)")
+                    print(f"✅ [{agent_name}] Kiro CLI 분석 완료 ({len(result)}자)")
                 except Exception as cli_err:
-                    print(f"⚠️ [{agent_name}] Claude CLI 분석 실패 ({repr(cli_err)}). Gemini Flash로 자동 폴백합니다.")
-                    md_ctx, db_ctx, navi_ctx = get_smart_context(agent_projects, log_text, db_filter=db_filter)
-                    fallback_prompt = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, jira_info, log_text)
-                    if feedback:
-                        fallback_prompt += f"\n\n[👔 팀장의 1차 검토 피드백 및 보완 지시]\n{feedback}\n\n위 피드백 사항을 반드시 반영하여 기존 분석 보고서를 보완 및 최종 업데이트하십시오."
-                    result = await call_gemini_async(gemini_client, "gemini-2.5-flash", fallback_prompt, log_images)
-                    print(f"✅ [{agent_name}] Gemini Flash 폴백 분석 완료 ({len(result)}자)")
+                    print(f"⚠️ [{agent_name}] Kiro CLI 분석 실패 ({repr(cli_err)}). Gemini + Live 주입으로 폴백합니다.")
+                    result = await _gemini_with_live("Gemini-Fallback")
+                    print(f"✅ [{agent_name}] Gemini 폴백 분석 완료 ({len(result)}자)")
             else:
-                md_ctx, db_ctx, navi_ctx = get_smart_context(agent_projects, log_text, db_filter=db_filter)
-                prompt = build_agent_prompt(agent_data, md_ctx, db_ctx, navi_ctx, jira_info, log_text)
-                if feedback:
-                    prompt += f"\n\n[👔 팀장의 1차 검토 피드백 및 보완 지시]\n{feedback}\n\n위 피드백 사항을 반드시 반영하여 기존 분석 보고서를 보완 및 최종 업데이트하십시오."
-                result = await call_gemini_async(gemini_client, model_name, prompt, log_images)
-                print(f"✅ [{agent_name}] Gemini 분석 완료 ({len(result)}자)")
+                result = await _gemini_with_live(model_name)
+                print(f"✅ [{agent_name}] Gemini + Live 분석 완료 ({len(result)}자)")
         except Exception as agent_err:
             print(f"🔴 [{agent_name}] 에이전트 분석 중 치명적 오류 발생 (생략 진행): {agent_err}")
             result = f"⚠️ **[{agent_name} 에이전트 업무 불능]** API 호출 한도(Rate Limit), 할당량(Quota) 초과 또는 연동 오류가 발생하여 이 영역에 대한 심층 분석을 완료할 수 없습니다.\n* (상세 오류내용: {str(agent_err)})"
@@ -2213,7 +2565,7 @@ async def process_auto_orchestration(request: Request):
         log_images = req_data.get("log_images", [])
         available_agents = req_data.get("available_agents", [])
         available_projects = req_data.get("available_projects", [])
-        leader_engine = req_data.get("leader_engine", "Claude-CLI")
+        leader_engine = req_data.get("leader_engine", "Kiro-CLI")
 
         run_development = req_data.get("run_development") or req_data.get("runDevelopment") or False
         create_branch = req_data.get("create_branch") or req_data.get("createBranch") or False

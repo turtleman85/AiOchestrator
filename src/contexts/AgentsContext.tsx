@@ -2,8 +2,8 @@ import React, { createContext, useContext, useState } from 'react';
 
 export type AgentStatus = 'idle' | 'working' | 'debating' | 'moving' | 'thinking' | 'resting' | 'waiting';
 
-// 💡 엔진 타입 세분화 (Flash/Pro/Claude-CLI 하이브리드 지원)
-export type EngineType = 'Gemini-Flash' | 'Gemini-Pro' | 'Claude-CLI' | 'Claude' | 'GPT-4';
+// 💡 엔진 타입 세분화 (Flash/Pro/Kiro-CLI 하이브리드 지원)
+export type EngineType = 'Gemini-Flash' | 'Gemini-Pro' | 'Kiro-CLI' | 'Claude-CLI' | 'Claude' | 'GPT-4';
 
 export interface Agent {
     id: string;
@@ -63,7 +63,7 @@ export const AgentsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         {
             id: 'agent_be1',
             name: '백엔드/DB 에이전트1',
-            engine: 'Claude-CLI', // 💡 초기 셋팅 Claude-CLI로 설정
+            engine: 'Kiro-CLI', // 💡 초기 셋팅 Kiro-CLI로 설정 (MCP 자율 탐색)
             role: 'backend',
             status: 'idle',
             spriteAsset: '👨‍💻',
@@ -99,7 +99,7 @@ export const AgentsProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         {
             id: 'agent_leader',
             name: '팀장',
-            engine: 'Gemini-Flash', // 💡 초기 셋팅 Gemini-Flash로 설정 (Claude-CLI는 필요 시 선택)
+            engine: 'Kiro-CLI', // 💡 초기 셋팅 Kiro-CLI로 설정 (MCP 자율 탐색)
             role: 'leader',
             status: 'idle',
             spriteAsset: '👔',
