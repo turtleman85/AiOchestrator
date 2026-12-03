@@ -431,6 +431,23 @@ function Dashboard() {
 	const [meetingTick, setMeetingTick] = useState(0);
 
 	const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
+
+	// 🧩 Kiro CLI가 제공하는 모델 목록 (에이전트별 모델 선택용, 백엔드 /api/v1/kiro/models)
+	const [kiroModels, setKiroModels] = useState<
+		{
+			id: string;
+			name: string;
+			description: string;
+			multiplier: number | null;
+			unit: string;
+		}[]
+	>([]);
+	useEffect(() => {
+		fetch("http://127.0.0.1:8000/api/v1/kiro/models")
+			.then((r) => r.json())
+			.then((d) => setKiroModels(d.models || []))
+			.catch(() => setKiroModels([]));
+	}, []);
 	const [orchestrationMode, setOrchestrationMode] = useState<
 		"parallel" | "pipeline"
 	>("parallel");
@@ -956,6 +973,7 @@ function Dashboard() {
 							log_text: logInput,
 							log_images: attachedImages,
 							working_agents: activeTeam,
+							leader_model: agents.find((a) => a.role === "leader")?.model,
 							projects: Array.from(
 								new Set(activeTeam.flatMap((a) => a.assignedProjects)),
 							),
@@ -1088,9 +1106,11 @@ function Dashboard() {
 							name: a.name,
 							role: a.role,
 							engine: a.engine,
+							model: a.model,
 						})),
 						available_projects: projects.map((p) => p.id),
 						leader_engine: leader.engine,
+						leader_model: leader.model,
 						run_development: runDevelopment,
 						create_branch: createBranch,
 						use_self_reflection: true,
@@ -1155,6 +1175,7 @@ function Dashboard() {
 							id: agent.id,
 							name: agent.name,
 							engine: agent.engine,
+							model: agent.model,
 							role: agent.role,
 							system_prompt: "",
 						},
@@ -2099,7 +2120,11 @@ function Dashboard() {
 													{agent.name}
 												</div>
 												<div className="text-[9px] text-slate-500 mt-0.5">
-													엔진: {agent.engine} ({agent.role})
+													엔진: {agent.engine}
+													{agent.engine === "Kiro-CLI" && agent.model
+														? ` · ${agent.model}`
+														: ""}{" "}
+													({agent.role})
 												</div>
 												<div
 													className={`mt-1.5 inline-flex text-[9px] px-1.5 py-0.5 rounded font-bold ${agent.isActive ? `bg-${themeColor}-500/10 text-${themeColor}-400 border border-${themeColor}-500/20` : "bg-slate-800 text-slate-500 border border-slate-700"}`}
@@ -2309,6 +2334,40 @@ function Dashboard() {
 									</option>
 								</select>
 							</div>
+
+							{/* 🧩 Kiro-CLI 엔진일 때만: 에이전트별 모델 선택 */}
+							{editingAgent.engine === "Kiro-CLI" && (
+								<div>
+									<label className="block text-[10px] font-bold text-slate-400 mb-1">
+										모델 (Kiro-CLI)
+									</label>
+									<select
+										value={editingAgent.model || ""}
+										onChange={(e) =>
+											setEditingAgent({
+												...editingAgent,
+												model: e.target.value || undefined,
+											})
+										}
+										className="w-full bg-[#090d16] border border-slate-700 rounded px-3 py-2 text-xs text-slate-100 outline-none focus:border-emerald-500/50"
+									>
+										<option value="">기본값 (Kiro 설정 따름)</option>
+										{kiroModels.map((m) => (
+											<option key={m.id} value={m.id}>
+												{m.name}
+												{m.multiplier != null
+													? ` · ${m.multiplier}x ${m.unit}`
+													: ""}
+											</option>
+										))}
+									</select>
+									<p className="text-[9px] text-slate-500 mt-1">
+										{kiroModels.length === 0
+											? "모델 목록을 불러오지 못했어요. 백엔드(8000)가 실행 중인지 확인하세요."
+											: "배율이 높을수록 크레딧을 더 많이 씁니다."}
+									</p>
+								</div>
+							)}
 
 							<div className="pt-4 flex gap-2">
 								<button

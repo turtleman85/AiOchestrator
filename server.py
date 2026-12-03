@@ -840,9 +840,48 @@ KIRO_CLI_PATH = (
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
-async def call_claude_cli_async(prompt, cwd=None, role="backend"):
+# --- [🧩 Kiro CLI 모델 목록 조회/검증] ---
+_KIRO_MODELS_CACHE = {"ts": 0.0, "models": []}
+_KIRO_MODELS_TTL = 3600  # 1시간 캐시 (호출마다 4초 안팎 걸리는 조회를 피하기 위함)
+
+
+def get_kiro_models(force=False):
+    """
+    kiro-cli가 지원하는 모델 목록을 조회한다. (kiro-cli chat --list-models --format json)
+    조회에 실패하면 직전 캐시를 그대로 돌려준다. 반환: [{id, name, description, multiplier, unit}]
+    """
+    import time as _t
+    now = _t.time()
+    if not force and _KIRO_MODELS_CACHE["models"] and now - _KIRO_MODELS_CACHE["ts"] < _KIRO_MODELS_TTL:
+        return _KIRO_MODELS_CACHE["models"]
+    try:
+        proc = subprocess.run(
+            [KIRO_CLI_PATH, "chat", "--list-models", "--format", "json"],
+            capture_output=True, timeout=60,
+        )
+        data = json.loads(_ANSI_ESCAPE.sub("", decode_output(proc.stdout)))
+        models = [
+            {
+                "id": m["model_id"],
+                "name": m.get("model_name", m["model_id"]),
+                "description": m.get("description", ""),
+                "multiplier": m.get("rate_multiplier"),
+                "unit": m.get("rate_unit", "Credit"),
+            }
+            for m in data.get("models", []) if m.get("model_id")
+        ]
+        if models:
+            _KIRO_MODELS_CACHE.update(ts=now, models=models)
+    except Exception as e:
+        print(f"⚠️ [Kiro CLI] 모델 목록 조회 실패: {e}")
+    return _KIRO_MODELS_CACHE["models"]
+
+
+async def call_claude_cli_async(prompt, cwd=None, role="backend", model=None):
     """
     로컬 Kiro CLI 하네스 호출 (기존 Claude-CLI 자리를 그대로 대체).
+    - model: 에이전트별로 지정한 Kiro 모델 ID (예: 'claude-sonnet-5.5'). 비우면 Kiro 기본값(Auto)을 쓴다.
+      kiro-cli가 실제로 제공하는 모델 목록에 없는 값은 무시하고 기본 모델로 실행한다.
     - kiro-cli chat --no-interactive --trust-all-tools 로 one-shot 실행, 프롬프트는 stdin 전달
     - MCP(filesystem / multi_db / opensearch 등)는 ~/.kiro/settings/mcp.json 설정을 kiro-cli가 직접 사용
     - cwd를 프로젝트 폴더로 주면 해당 프로젝트의 .kiro/steering/*.md 가 자동 로드됨
@@ -857,8 +896,19 @@ async def call_claude_cli_async(prompt, cwd=None, role="backend"):
     cmd = [KIRO_CLI_PATH, "chat", "--no-interactive", "--trust-all-tools", "--wrap", "never"]
     work_dir = cwd if (cwd and os.path.isdir(cwd)) else r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator"
 
+    # 🧩 에이전트별 모델 지정 (목록에 있는 모델 ID만 허용)
+    model_label = "기본"
+    if model:
+        known = await asyncio.get_event_loop().run_in_executor(None, get_kiro_models)
+        known_ids = {m["id"] for m in known}
+        if model in known_ids:
+            cmd += ["--model", model]
+            model_label = model
+        else:
+            print(f"⚠️ [Kiro CLI] 알 수 없는 모델 '{model}' → 기본 모델로 실행합니다. (사용 가능: {', '.join(sorted(known_ids)) or '목록 조회 실패'})")
+
     async with CLAUDE_SEMAPHORE:
-        print(f"🔵 [Kiro CLI] 프로세스 시작 (cwd: {work_dir}, role: {role}, 프롬프트 {len(prompt)}자)")
+        print(f"🔵 [Kiro CLI] 프로세스 시작 (cwd: {work_dir}, role: {role}, 모델: {model_label}, 프롬프트 {len(prompt)}자)")
         loop = asyncio.get_event_loop()
 
         def _run_subprocess():
@@ -870,25 +920,35 @@ async def call_claude_cli_async(prompt, cwd=None, role="backend"):
                 timeout=CLAUDE_TIMEOUT_SECONDS,
             )
 
+        import time as _time
+        _t0 = _time.time()
         try:
             proc = await loop.run_in_executor(None, _run_subprocess)
         except subprocess.TimeoutExpired:
             print(f"🔴 [Kiro CLI] {CLAUDE_TIMEOUT_SECONDS}초 타임아웃 → 프로세스 강제 종료")
             raise Exception(f"Kiro CLI 타임아웃 ({CLAUDE_TIMEOUT_SECONDS}초 초과)")
+        _elapsed = _time.time() - _t0
 
         # stdout = 최종 답변, stderr = 툴 실행 로그([tool] Running ...)
         result = _ANSI_ESCAPE.sub("", decode_output(proc.stdout)).strip()
         tool_log = _ANSI_ESCAPE.sub("", decode_output(proc.stderr))
-        tool_lines = [l for l in tool_log.splitlines() if l.strip().startswith("[tool] Running")]
+        # kiro-cli 로그 형식이 호출마다 다름("[tool] Running: @x/y", "[tool] @x/y", "[tool] Read File" 등) → status 줄만 제외하고 센다
+        tool_lines = [l.strip()[len("[tool] "):] for l in tool_log.splitlines()
+                      if l.strip().startswith("[tool] ") and not l.strip().startswith("[tool] status:")]
+        mcp_calls = [t.replace("Running:", "").strip() for t in tool_lines if "@" in t]
         if tool_lines:
-            print(f"🛠️ [Kiro CLI] MCP/툴 호출 {len(tool_lines)}회: " + ", ".join(l.split("Running:")[-1].strip() for l in tool_lines[:8]))
+            print(f"🛠️ [Kiro CLI] 툴 호출 {len(tool_lines)}회 (MCP {len(mcp_calls)}회: {', '.join(mcp_calls[:8]) or '없음'})")
+        # 툴 실행 실패는 에러가 아니어도 눈에 띄게 남긴다 (예: DB 조회 실패를 놓치지 않기 위함)
+        failed_lines = [l.strip() for l in tool_log.splitlines() if "status: Failed" in l]
+        if failed_lines:
+            print(f"⚠️ [Kiro CLI] 툴 실행 실패 {len(failed_lines)}건: " + " / ".join(l.split("Failed:")[-1].strip() for l in failed_lines[:5]))
 
         if proc.returncode != 0 or not result:
             error_msg = f"stdout: {result[:500]}\nstderr: {tool_log[-800:]}"
-            print(f"🔴 [Kiro CLI] 에러 발생 (exit code {proc.returncode}): {error_msg}")
+            print(f"🔴 [Kiro CLI] 에러 발생 (exit code {proc.returncode}, {_elapsed:.0f}초): {error_msg}")
             raise Exception(f"Kiro CLI 에러 (exit code {proc.returncode}): {error_msg}")
 
-        print(f"🟢 [Kiro CLI] 프로세스 완료 (결과 {len(result)}자)")
+        print(f"🟢 [Kiro CLI] 프로세스 완료 (role: {role}, 모델: {model_label}, {_elapsed:.0f}초, 프롬프트 {len(prompt)}자 → 결과 {len(result)}자, 툴 호출 {len(tool_lines)}회)")
 
         # 💡 토큰 추정치 누적 (1토큰 ≈ 3글자 기준)
         usage = request_token_usage.get()
@@ -1050,6 +1110,21 @@ def build_agent_prompt(agent, md_ctx, db_ctx, navi_ctx, jira_info, log_text, eng
         """
 
 
+def _available_db_names_for_prompt():
+    """db-config.json에서 실제 접속 가능한 DB 이름만 추린다. (사번/비번 placeholder가 남은 항목은 제외, 비밀값은 읽지 않음)"""
+    try:
+        with open(_DB_CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return []
+    names = []
+    for name, c in cfg.items():
+        if any("{" in str(v) for v in c.values()):
+            continue
+        names.append(f"{name}({c.get('type', '?')})")
+    return names
+
+
 # --- [🧠 Claude CLI용 경량 프롬프트 빌더] ---
 def build_claude_cli_prompt(agent, jira_info, log_text, engine_label="Claude-CLI"):
     """Claude CLI 에이전트용 경량 프롬프트. MCP가 직접 파일/DB에 접근하므로 컨텍스트 삽입 불필요."""
@@ -1105,12 +1180,26 @@ CLAUDE.md 파일이 있다면 반드시 먼저 읽고 아키텍처를 파악하�
             db_hint = "\n📊 DB 스키마 엑셀 경로: C:\\Users\\LEEJAEJUN\\IdeaProjects\\db_meta"
             db_hint += "\nDB Assistant MCP를 활용하여 실제 데이터베이스를 직접 조회할 수도 있습니다."
 
+        db_names = _available_db_names_for_prompt()
+        db_guide = ""
+        if db_names:
+            db_guide = (
+                "\n🗄️ [DB 조회 지침 — multi_db MCP]\n"
+                f"- 조회 가능한 DB(db 파라미터 값): {', '.join(db_names)}. 목록에 없는 DB 이름(예: SMTCDEV)을 만들어 쓰지 마십시오.\n"
+                "- 소스(Entity / QueryDSL / MyBatis Mapper XML)를 따라가다 테이블·컬럼이 나오면, 추정하지 말고 "
+                "get_table_schema(db, table)로 실제 컬럼을 확인하십시오.\n"
+                "- 코드값·분류값처럼 데이터 확인이 꼭 필요할 때만 query_database(db, sql)를 사용하십시오. "
+                "SELECT만 가능하고 최대 100건으로 제한되며, 개인정보(주민번호·성명·연락처 등) 컬럼은 조회하지 마십시오.\n"
+                "- DB 조회가 실패하면 오류 내용을 보고서에 그대로 적고, 추측으로 대체하지 마십시오.\n"
+            )
+
         return f"""당신은 GS Retail의 백엔드/DB 전문 분석 에이전트 '{agent_name}'입니다.
 
 📁 담당 프로젝트 경로: {project_paths}{db_hint}
 위 프로젝트의 소스코드를 filesystem MCP를 활용하여 직접 탐색하고 분석하십시오.
 CLAUDE.md 파일이 있다면 반드시 먼저 읽고 아키텍처를 파악하십시오.
-
+⚡ 소스 검색은 위 '담당 프로젝트 경로' 안에서만 수행하십시오. 상위 폴더(C:\\Users\\LEEJAEJUN\\IdeaProjects 전체)를 검색하거나 훑지 마십시오. 느려지고 분석 범위가 흐려집니다.
+{db_guide}
 🔍 [백엔드/DB 전문 분석 지침]
 1. 임의로 테이블 명을 추정하거나 지어내지 마십시오. DB 스키마 엑셀이나 DB MCP로 확인된 테이블만 제시하십시오.
 2. 컨트롤러(Controller) → 서비스(Service) → DAO/Mapper 순으로 데이터 흐름을 추적하십시오.
@@ -1497,12 +1586,39 @@ async def git_checkout_new_branch(projects: list, jira_key: str) -> str:
     return await asyncio.to_thread(git_checkout_new_branch_sync, projects, jira_key)
 
 
+# --- [🛠️ 개발 모드 전용 모델 자동 선택] ---
+# 코드를 직접 수정하는 호출(개발/빌드 오류 재수정)은 분석용 에이전트 모델과 별개로 개발에 적합한 모델을 쓴다.
+# 우선순위: ① .env의 DEV_MODEL (kiro-cli 목록에 있을 때) → ② 아래 선호 순서 중 실제 제공되는 첫 모델 → ③ None(Kiro 기본값)
+DEV_MODEL_PREFERENCE = ["claude-sonnet-5.5", "claude-sonnet-5", "claude-sonnet-4.6", "claude-sonnet-4.5"]
+
+
+async def pick_dev_model():
+    """개발 모드에서 쓸 Kiro 모델 ID를 고른다. 적합한 모델이 없으면 None(기본 모델)."""
+    models = await asyncio.get_event_loop().run_in_executor(None, get_kiro_models)
+    available = {m["id"] for m in models}
+
+    forced = (os.getenv("DEV_MODEL") or "").strip()
+    if forced:
+        if forced in available:
+            return forced
+        print(f"⚠️ [개발 모드] .env의 DEV_MODEL='{forced}' 은(는) 사용 가능한 모델이 아닙니다. 자동 선택으로 진행합니다.")
+
+    for candidate in DEV_MODEL_PREFERENCE:
+        if candidate in available:
+            return candidate
+    return None
+
+
 async def run_development_agents(projects: list, final_report: str, jira_info: str, log_text: str, use_verify_loop: bool = False) -> str:
     """
     분석 보고서를 기반으로 지정된 프로젝트들의 자동 코드 개발을 수행합니다.
     """
     base_dir = r"C:\Users\LEEJAEJUN\IdeaProjects"
     log_messages = []
+
+    # 🛠️ 개발에 적합한 모델을 한 번 정해 개발/재수정 호출에 공통 적용
+    dev_model = await pick_dev_model()
+    print(f"🛠️ [개발 모드] 자동 선택 모델: {dev_model or '기본(Kiro 설정)'}")
     
     for proj in projects:
         if proj == "db_meta":
@@ -1534,7 +1650,7 @@ GS 리테일 개발 에이전트로서, 아래의 [통합 분석 보고서]와 [
 5. 코드 수정이 완료되면 어떤 파일들이 수정되었는지 최종 요약을 작성해 주십시오.
 """
         try:
-            result = await call_claude_cli_async(dev_prompt, cwd=proj_path, role="backend")
+            result = await call_claude_cli_async(dev_prompt, cwd=proj_path, role="backend", model=dev_model)
             print(f"🟢 [{proj}] 1차 개발 완료!")
             
             # 빌드 검증 및 자가 수정 루프
@@ -1596,7 +1712,7 @@ GS 리테일 개발 에이전트로서, 아래의 [통합 분석 보고서]와 [
 """
                         try:
                             print(f"🔄 [{proj}] 에러 피드백을 전달하여 자동 재수정 요청 중...")
-                            result = await call_claude_cli_async(fix_prompt, cwd=proj_path, role="backend")
+                            result = await call_claude_cli_async(fix_prompt, cwd=proj_path, role="backend", model=dev_model)
                             print(f"🟢 [{proj}] {iteration}차 재수정 완료!")
                         except Exception as fix_err:
                             print(f"🔴 [{proj}] 재수정 에이전트 호출 중 에러 발생: {fix_err}")
@@ -1612,6 +1728,14 @@ GS 리테일 개발 에이전트로서, 아래의 [통합 분석 보고서]와 [
             print(f"🔴 [{proj}] 개발 중 에러: {e}")
             
     return "\n\n".join(log_messages)
+
+
+# --- [🧩 Kiro 모델 목록 API (에이전트 설정 화면의 모델 선택용)] ---
+@app.get("/api/v1/kiro/models")
+async def list_kiro_models():
+    loop = asyncio.get_event_loop()
+    models = await loop.run_in_executor(None, get_kiro_models)
+    return {"models": models}
 
 
 # --- [🎯 프로젝트 디렉토리 목록 조회 API] ---
@@ -1642,6 +1766,7 @@ async def process_orchestration(request: Request):
         jira_key = req_data.get("jira_key") or req_data.get("jiraKey")
         log_text = req_data.get("log_text") or req_data.get("text") or req_data.get("prompt") or ""
         log_images = req_data.get("log_images", [])
+        leader_kiro_model = req_data.get("leader_model") or None  # 🧩 팀장 피드백/취합에 쓸 Kiro 모델
 
         # 신규 파라미터 파싱
         run_development = req_data.get("run_development") or req_data.get("runDevelopment") or False
@@ -1761,7 +1886,7 @@ async def process_orchestration(request: Request):
                     primary_project = next((p for p in agent_projects if p != "db_meta"), None)
                     cwd = f"C:\\Users\\LEEJAEJUN\\IdeaProjects\\{primary_project}" if primary_project else None
                     try:
-                        result = await call_claude_cli_async(prompt, cwd=cwd, role=agent_role)
+                        result = await call_claude_cli_async(prompt, cwd=cwd, role=agent_role, model=agent_data.get("model"))
                         print(f"✅ [{agent_name}] Kiro CLI 독립 분석 완료! (결과 {len(result)}자)")
                     except Exception as cli_err:
                         print(f"⚠️ [{agent_name}] Kiro CLI 분석 실패 ({cli_err}). Gemini + Live 주입으로 폴백합니다.")
@@ -1869,7 +1994,7 @@ async def process_orchestration(request: Request):
                 print(f"👑 [{agent_name}] 팀장 피드백 생성 중...")
                 try:
                     # 팀장은 항상 리더 롤로 동작
-                    feedback = await call_claude_cli_async(feedback_prompt, cwd=r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator", role="leader")
+                    feedback = await call_claude_cli_async(feedback_prompt, cwd=r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator", role="leader", model=leader_kiro_model)
                     print(f"💬 [{agent_name}] 팀장 피드백 완료!")
                 except Exception as e:
                     print(f"⚠️ [{agent_name}] 팀장 피드백 생성 실패. (Gemini 폴백): {e}")
@@ -1892,7 +2017,7 @@ async def process_orchestration(request: Request):
                 print(f"🔥 [{agent_name}] 2차 재분석(Refinement) 시작...")
                 try:
                     if is_claude_cli and not log_images:
-                        final_res = await call_claude_cli_async(round2_prompt, cwd=r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator", role=agent_data.get("role", "backend"))
+                        final_res = await call_claude_cli_async(round2_prompt, cwd=r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator", role=agent_data.get("role", "backend"), model=agent_data.get("model"))
                     else:
                         final_res = await call_gemini_async(gemini_client, "gemini-2.5-flash", round2_prompt, log_images)
                     print(f"✅ [{agent_name}] 2차 재분석 완료!")
@@ -1923,7 +2048,8 @@ async def process_orchestration(request: Request):
                 response_text = await call_claude_cli_async(
                     synthesis_prompt,
                     cwd=r"C:\Users\LEEJAEJUN\IdeaProjects\aiOrchestrator",
-                    role="backend"
+                    role="backend",
+                    model=leader_kiro_model
                 )
                 print("✨ [최종 완수] Claude CLI 멀티 에이전트 취합 리포트 완성!")
             except Exception as claude_err:
@@ -2155,7 +2281,8 @@ async def run_auto_orchestration_core(
     use_self_reflection: bool = False,
     use_verify_loop: bool = False,
     orchestration_mode: str = "parallel",
-    generate_pt: bool = False
+    generate_pt: bool = False,
+    leader_kiro_model: str = None
 ):
     global auto_status
     # 💡 토큰 사용량 측정 시작
@@ -2209,7 +2336,7 @@ async def run_auto_orchestration_core(
 
     if is_leader_claude_cli:
         try:
-            planning_raw = await call_claude_cli_async(planning_prompt, role="backend")
+            planning_raw = await call_claude_cli_async(planning_prompt, role="backend", model=leader_kiro_model)
         except Exception as cli_err:
             print(f"⚠️ [팀장 1단계] Claude CLI 기획 실패 ({cli_err}). Gemini Flash로 자동 폴백합니다.")
             planning_raw = await call_gemini_async(gemini_client, "gemini-2.5-flash", planning_prompt, log_images)
@@ -2304,7 +2431,7 @@ async def run_auto_orchestration_core(
                 primary_project = next((p for p in agent_projects if p != "db_meta"), None)
                 cwd = f"C:\\Users\\LEEJAEJUN\\IdeaProjects\\{primary_project}" if primary_project else None
                 try:
-                    result = await call_claude_cli_async(prompt, cwd=cwd, role=agent_role)
+                    result = await call_claude_cli_async(prompt, cwd=cwd, role=agent_role, model=base_agent.get("model"))
                     print(f"✅ [{agent_name}] Kiro CLI 분석 완료 ({len(result)}자)")
                 except Exception as cli_err:
                     print(f"⚠️ [{agent_name}] Kiro CLI 분석 실패 ({repr(cli_err)}). Gemini + Live 주입으로 폴백합니다.")
@@ -2442,7 +2569,7 @@ async def run_auto_orchestration_core(
             try:
                 # 팀장 엔진을 사용하여 피드백 생성
                 if leader_model == "claude-cli":
-                    reflection_raw = await call_claude_cli_async(reflection_prompt, role="backend")
+                    reflection_raw = await call_claude_cli_async(reflection_prompt, role="backend", model=leader_kiro_model)
                 else:
                     reflection_raw = await call_gemini_async(gemini_client, leader_model, reflection_prompt)
                     
@@ -2502,7 +2629,7 @@ async def run_auto_orchestration_core(
 
     if leader_model == "claude-cli":
         try:
-            final_report = await call_claude_cli_async(review_prompt, role="backend")
+            final_report = await call_claude_cli_async(review_prompt, role="backend", model=leader_kiro_model)
         except Exception as cli_err:
             print(f"⚠️ [팀장 3/4단계] Claude CLI 검토/통합 실패 ({cli_err}). Gemini Flash로 자동 폴백합니다.")
             final_report = await call_gemini_async(gemini_client, "gemini-2.5-flash", review_prompt)
@@ -2639,6 +2766,7 @@ async def process_auto_orchestration(request: Request):
         available_agents = req_data.get("available_agents", [])
         available_projects = req_data.get("available_projects", [])
         leader_engine = req_data.get("leader_engine", "Kiro-CLI")
+        leader_kiro_model = req_data.get("leader_model") or None  # 🧩 팀장이 쓸 Kiro 모델 (기획/검토/취합)
 
         run_development = req_data.get("run_development") or req_data.get("runDevelopment") or False
         create_branch = req_data.get("create_branch") or req_data.get("createBranch") or False
@@ -2654,6 +2782,7 @@ async def process_auto_orchestration(request: Request):
             available_agents=available_agents,
             available_projects=available_projects,
             leader_engine=leader_engine,
+            leader_kiro_model=leader_kiro_model,
             create_branch=create_branch,
             run_development=run_development,
             use_self_reflection=use_self_reflection,

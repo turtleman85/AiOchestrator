@@ -9,6 +9,7 @@ export interface Agent {
     id: string;
     name: string;
     engine: EngineType;
+    model?: string;         // 🧩 Kiro-CLI 엔진일 때 사용할 모델 ID (비우면 Kiro 기본값). 예: 'claude-sonnet-5.5'
     role: string;           // 💡 커스텀 역할 지원을 위해 string으로 변경 (기존: 'backend' | 'frontend' | 'leader')
     persona?: string;       // 💡 사용자 정의 페르소나 (역할/행동 지침 프롬프트)
     status: AgentStatus;
