@@ -411,6 +411,8 @@ function Dashboard() {
 	const [createBranch, setCreateBranch] = useState(false);
 	const [requireLeaderFeedback, setRequireLeaderFeedback] = useState(false);
 	const [runTesting, setRunTesting] = useState(false);
+	const [sparrowCommit, setSparrowCommit] = useState(false); // 🛡 스패로우 검사 (개발 진행과 함께면 '검사 후 커밋', 단독이면 수시분석만)
+	const [sparrowBranch, setSparrowBranch] = useState(""); // 🛡 수시분석 대상 브랜치명 (비우면 현재 브랜치)
 	const [generatePt, setGeneratePt] = useState(false);
 	const [requestMode, setRequestMode] = useState<"unified" | "individual">(
 		"unified",
@@ -443,7 +445,7 @@ function Dashboard() {
 		}[]
 	>([]);
 	useEffect(() => {
-		fetch("http://127.0.0.1:8000/api/v1/kiro/models")
+		fetch("/api/v1/kiro/models")
 			.then((r) => r.json())
 			.then((d) => setKiroModels(d.models || []))
 			.catch(() => setKiroModels([]));
@@ -474,7 +476,7 @@ function Dashboard() {
 		const intervalId = window.setInterval(async () => {
 			try {
 				const res = await fetch(
-					"http://127.0.0.1:8000/api/v1/orchestrate/auto/status",
+					"/api/v1/orchestrate/auto/status",
 				);
 				if (!res.ok) return;
 				const statusData = await res.json();
@@ -558,7 +560,7 @@ function Dashboard() {
 
 						// Reset backend to idle to prevent loop
 						await fetch(
-							"http://127.0.0.1:8000/api/v1/orchestrate/auto/status/reset",
+							"/api/v1/orchestrate/auto/status/reset",
 							{ method: "POST" },
 						).catch(() => {});
 					}
@@ -723,7 +725,7 @@ function Dashboard() {
 
 	useEffect(() => {
 		if (isAddingProject && localDirectories.length === 0) {
-			fetch("http://localhost:8000/api/v1/projects/directories")
+			fetch("/api/v1/projects/directories")
 				.then((res) => res.json())
 				.then((data) => {
 					if (data.status === "success") {
@@ -912,6 +914,74 @@ function Dashboard() {
 		);
 	};
 
+	// 🛡 스패로우 단독 모드: 수동 모드에서 '개발 진행' 없이 스패로우 검사만 켠 상태
+	const sparrowSelectable = runDevelopment || agentPanelTab === "manual";
+	const sparrowOnlyMode =
+		agentPanelTab === "manual" && sparrowCommit && !runDevelopment;
+
+	// 요청 내용(또는 이미지)이 있으면 '에이전트 검토 → 문제 없으면 스패로우', 없으면 '스패로우만'
+	const sparrowReviewFirst =
+		sparrowOnlyMode && (logInput.trim().length > 0 || attachedImages.length > 0);
+	const sparrowCheckOnly = sparrowOnlyMode && !sparrowReviewFirst;
+
+	// 자동 모드로 바꾸면(개발 진행 없이는 선택 불가) 스패로우 단독 검사 체크는 해제
+	useEffect(() => {
+		if (!sparrowSelectable && sparrowCommit) setSparrowCommit(false);
+	}, [sparrowSelectable, sparrowCommit]);
+
+	// 🛡 스패로우 수시분석만 따로 요청: 선택한 프로젝트 + 지라 번호 + 브랜치명 (코드 수정/커밋 없음)
+	const handleSparrowCheck = async () => {
+		if (isAnalyzing) return;
+		const targetProjects = Array.from(
+			new Set(
+				agents
+					.filter((a) => a.isActive && a.role !== "leader")
+					.flatMap((a) => a.assignedProjects),
+			),
+		).filter((p) => p !== "db_meta");
+		if (targetProjects.length === 0) {
+			alert(
+				"스패로우 검사할 프로젝트가 선택되지 않았습니다. 좌측 프로젝트 목록에서 에이전트를 눌러 프로젝트를 선택해주세요.",
+			);
+			return;
+		}
+		setIsAnalyzing(true);
+		setCurrentReportHtml("");
+		setCurrentReportText("");
+		setAgentReports({});
+		setLastTokenUsage(null);
+		setPtDownloadUrl(null);
+		setFinalReport(
+			`[스패로우 수시분석 요청]\n- 프로젝트: ${targetProjects.join(", ")}\n- 지라 번호: ${jiraKey.trim() || "(없음)"}\n- 브랜치: ${sparrowBranch.trim() || "(현재 브랜치)"}\n\n스패로우 서버에 분석을 요청하고 완료를 기다립니다. 파일 수에 따라 수 분 걸릴 수 있어요.`,
+		);
+		try {
+			const response = await fetch("/api/v1/sparrow/check", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					projects: targetProjects,
+					jira_key: jiraKey.trim(),
+					branch: sparrowBranch.trim(),
+				}),
+			});
+			const data = await response.json();
+			if (!response.ok) {
+				throw new Error(data.detail || "백엔드 에러 발생");
+			}
+			setCurrentReportHtml(data.result_html || "");
+			setCurrentReportText(data.result || "");
+			setFinalReport(
+				"[스패로우 수시분석 완료]\n- 결과는 아래 리포트 뷰어에서 확인하세요.",
+			);
+		} catch (error) {
+			setFinalReport(
+				`[오류 발생]\n스패로우 검사 요청에 실패했습니다.\n상세: ${String(error)}`,
+			);
+		} finally {
+			setIsAnalyzing(false);
+		}
+	};
+
 	const handleStartOrchestration = async () => {
 		if (agentPanelTab === "auto" && leaderStatus?.step !== "idle") return; // 이미 실행 중이면 무시
 		if (agentPanelTab === "manual" && isAnalyzing) return;
@@ -964,7 +1034,7 @@ function Dashboard() {
 			// 1. API 통신 프로미스
 			const apiCallPromise = (async () => {
 				const response = await fetch(
-					"http://127.0.0.1:8000/api/v1/orchestrate",
+					"/api/v1/orchestrate",
 					{
 						method: "POST",
 						headers: { "Content-Type": "application/json" },
@@ -980,6 +1050,9 @@ function Dashboard() {
 							run_development: runDevelopment,
 							create_branch: createBranch,
 							require_leader_feedback: requireLeaderFeedback,
+							sparrow_after_review: sparrowReviewFirst,
+							sparrow_branch: sparrowBranch.trim(),
+							sparrow_commit: sparrowCommit,
 							run_testing: runTesting,
 							use_verify_loop: true,
 							generate_pt: generatePt,
@@ -1093,7 +1166,7 @@ function Dashboard() {
 
 		try {
 			const response = await fetch(
-				"http://127.0.0.1:8000/api/v1/orchestrate/auto",
+				"/api/v1/orchestrate/auto",
 				{
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
@@ -1114,6 +1187,7 @@ function Dashboard() {
 						run_development: runDevelopment,
 						create_branch: createBranch,
 						use_self_reflection: true,
+						sparrow_commit: sparrowCommit,
 						use_verify_loop: true,
 						orchestration_mode: orchestrationMode,
 						generate_pt: generatePt,
@@ -1163,7 +1237,7 @@ function Dashboard() {
 		updateAgentStatus(agent.id, "working");
 
 		try {
-			const response = await fetch("http://127.0.0.1:8000/api/v1/orchestrate", {
+			const response = await fetch("/api/v1/orchestrate", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
@@ -1351,7 +1425,7 @@ function Dashboard() {
 				)}
 
 				{/* Project List Rendering (Match Original Screenshot + Add/Delete Feature) */}
-				<div className="flex-1 overflow-y-auto custom-scrollbar space-y-3">
+				<div className="flex-1 min-h-[160px] overflow-y-auto custom-scrollbar space-y-3">
 					<div className="flex justify-between items-center mb-1">
 						<h2 className="text-[12px] font-extrabold text-slate-300">
 							프로젝트 목록
@@ -1557,7 +1631,9 @@ function Dashboard() {
 											checked={runDevelopment}
 											onChange={(e) => {
 												setRunDevelopment(e.target.checked);
-												if (!e.target.checked) setRunTesting(false);
+												if (!e.target.checked) {
+													setRunTesting(false);
+												}
 											}}
 											className="accent-emerald-500 w-3.5 h-3.5"
 										/>
@@ -1627,15 +1703,62 @@ function Dashboard() {
 											</div>
 										</div>
 									</label>
+									<label
+										className={`flex items-center gap-2 select-none ${sparrowSelectable ? "cursor-pointer hover:text-slate-350" : "cursor-not-allowed opacity-50"}`}
+										title={
+											runDevelopment
+												? "개발 결과를 스패로우로 검사한 뒤, 현재 브랜치를 확인하고 에이전트가 바꾼 파일만 로컬 커밋합니다. (push 안 함)"
+												: "개발과 별개로, 선택한 프로젝트의 브랜치 변경분을 스패로우 수시분석으로 요청합니다. (코드 수정/커밋 없음)"
+										}
+									>
+										<input
+											type="checkbox"
+											disabled={!sparrowSelectable}
+											checked={sparrowCommit}
+											onChange={(e) => setSparrowCommit(e.target.checked)}
+											className="accent-amber-500 w-3.5 h-3.5"
+										/>
+										<div>
+											<div className="text-[11px] font-bold text-slate-200">
+												{runDevelopment
+													? "스패로우 검사 후 커밋"
+													: sparrowReviewFirst ? "검토 후 스패로우 검사" : "스패로우 검사 (수시분석)"}
+											</div>
+											<div className="text-[9px] text-slate-500">
+												{runDevelopment
+													? "브랜치 확인 → 스패로우 → 로컬 커밋"
+													: sparrowReviewFirst ? "검토 → 문제 없으면 스패로우" : "선택 프로젝트의 브랜치 변경분 검사"}
+											</div>
+										</div>
+									</label>
 								</div>
+
+								{sparrowOnlyMode && (
+									<div className="mt-3 p-2 rounded bg-[#0d1420] border border-amber-500/30">
+										<div className="text-[10px] font-bold text-amber-400 mb-1">
+											{sparrowReviewFirst ? "🔍 검토 후 스패로우 수시분석" : "🛡 스패로우 수시분석 요청"}
+										</div>
+										<div className="text-[9px] text-slate-400 mb-2">
+											{sparrowReviewFirst ? "요청 내용대로 에이전트가 먼저 소스를 검토하고, 판정이 PASS(문제 없음)일 때만 이 브랜치의 변경분을 스패로우로 분석합니다. 문제가 있으면 스패로우는 건너뜁니다." : "요청 내용이 비어 있어 스패로우 분석만 진행합니다. 프로젝트를 선택하고 지라 번호와 브랜치명을 넣은 뒤 아래 버튼을 누르세요. (검토를 먼저 하려면 요청 내용을 적으세요)"}
+										</div>
+										<input
+											type="text"
+											value={sparrowBranch}
+											onChange={(e) => setSparrowBranch(e.target.value)}
+											placeholder="브랜치명 (비우면 현재 브랜치) 예: feature/GRIT-297664"
+											className="w-full bg-[#090d16] border border-slate-700 rounded px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-amber-500/50"
+										/>
+										<div className="text-[9px] text-slate-500 mt-1">
+											지라 번호는 위 &apos;Jira Issue Key&apos; 칸의 값을 씁니다. 현재 체크아웃된 브랜치와 다르면 요청하지 않아요.
+										</div>
+									</div>
+								)}
 							</div>
 
 							<div className="flex gap-2 mt-2">
 								<button
 									onClick={
-										agentPanelTab === "auto"
-											? handleStartAutoOrchestration
-											: handleStartOrchestration
+										agentPanelTab === "auto" ? handleStartAutoOrchestration : sparrowCheckOnly ? handleSparrowCheck : handleStartOrchestration
 									}
 									disabled={
 										(agentPanelTab === "auto" &&
@@ -1653,9 +1776,8 @@ function Dashboard() {
 									<Play className="w-4 h-4 fill-current" />
 									{agentPanelTab === "auto" && leaderStatus?.step !== "idle"
 										? leaderStatus.message
-										: isAnalyzing
-											? "기동 중..."
-											: "▶ 에이전트 기동"}
+										: isAnalyzing ? (sparrowCheckOnly ? "검사 요청 중..." : "기동 중...")
+											: sparrowReviewFirst ? "🔍 검토 후 스패로우 검사" : sparrowCheckOnly ? "🛡 스패로우 검사 요청" : "▶ 에이전트 기동"}
 								</button>
 								<button className="bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg p-3 border border-slate-700 transition-colors shadow-lg">
 									<RefreshCw className="w-4 h-4" />
@@ -1959,7 +2081,7 @@ function Dashboard() {
 								</span>
 							</div>
 							<a
-								href={`http://127.0.0.1:8000${ptDownloadUrl}`}
+								href={`${ptDownloadUrl}`}
 								download
 								className="px-3 py-1.5 bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-bold rounded-md shadow-sm transition-colors flex items-center gap-1.5"
 							>
