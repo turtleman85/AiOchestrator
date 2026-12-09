@@ -1,3 +1,9 @@
+import os
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except ImportError:
+    pass
 from mcp.server.fastmcp import FastMCP
 import requests
 import json
@@ -7,9 +13,9 @@ import urllib.parse
 # SSL 인증서 경고 무시 (사내망/VPC 엔드포인트용)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# OpenSearch 설정
-OPENSEARCH_URL = "{OPENSEARCH_URL}"
-AUTH = ("{OPENSEARCH_USER}", "{OPENSEARCH_PASSWORD}")
+# OpenSearch 설정 (접속 정보는 .env 에서 읽음: OPENSEARCH_URL / OPENSEARCH_USER / OPENSEARCH_PASSWORD)
+OPENSEARCH_URL = os.getenv("OPENSEARCH_URL", "{OPENSEARCH_URL}")
+AUTH = (os.getenv("OPENSEARCH_USER", "{OPENSEARCH_USER}"), os.getenv("OPENSEARCH_PASSWORD", "{OPENSEARCH_PASSWORD}"))
 
 mcp = FastMCP("OpenSearch-Monitoring")
 

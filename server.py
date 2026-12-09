@@ -545,8 +545,8 @@ _ORACLE_INSTANT_CLIENT_DIR = r"C:\Oracle2\instantclient_23_0"
 _DB_CONFIG_PATH = r"C:\mcp-oracle\config\db-config.json"
 
 # OpenSearch 설정 (mcp_opensearch_server.py와 동일)
-_OPENSEARCH_URL = "{OPENSEARCH_URL}"
-_OPENSEARCH_AUTH = ("{OPENSEARCH_USER}", "{OPENSEARCH_PASSWORD}")
+_OPENSEARCH_URL = os.getenv("OPENSEARCH_URL", "{OPENSEARCH_URL}")
+_OPENSEARCH_AUTH = (os.getenv("OPENSEARCH_USER", "{OPENSEARCH_USER}"), os.getenv("OPENSEARCH_PASSWORD", "{OPENSEARCH_PASSWORD}"))
 
 
 def _ensure_oracle_client():
